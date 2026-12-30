@@ -20,6 +20,8 @@ type FilterContext interface {
 	ParentPropertyName() string
 	SetParentPropertyName(name string)
 
+	// Path returns the path to the current node. Queries keep track of it by
+	// themselves. The segments pushed here only count in a context of your own.
 	Path() string
 	PushPathSegment(segment string)
 	PopPathSegment()
@@ -51,19 +53,42 @@ type FilterContext interface {
 // filterContext is the concrete implementation of FilterContext
 type filterContext struct {
 	_index
+	position
 
-	propertyName          string
-	parent                *yaml.Node
-	parentPropertyName    string
-	pathSegments          []string
-	pendingPathSegments   map[*yaml.Node]string // tracks path segments for nodes from wildcards/slices
-	pendingPropertyNames  map[*yaml.Node]string // tracks property names for nodes from wildcards (for @parentProperty)
-	root                  *yaml.Node
-	arrayIndex            int
+	pathSegments         []string
+	pendingPathSegments  map[*yaml.Node]string // tracks path segments for nodes from wildcards/slices
+	pendingPropertyNames map[*yaml.Node]string // tracks property names for nodes from wildcards (for @parentProperty)
+
+	// The path to what the current node is in, which its neighbors are in too.
+	around     *place
+	aroundPath string
+
+	root                   *yaml.Node
 	parentTrackingActive   bool
 	propertyTrackingActive bool
 	pathTrackingActive     bool
 	indexTrackingActive    bool
+
+	run   *evaluation     // nil until there is something to share or to stop
+	reads contextVarUsage // what the path reads from the position
+	keyed bool            // what a filter says also depends on names or parents
+
+	// The path goes to names or parents, or says where a node is, so its places are
+	// kept, and the names and parents by node are not.
+	placed bool
+}
+
+// position is where in the document an evaluation is, and what the context
+// variables are taken from.
+type position struct {
+	propertyName       string
+	parent             *yaml.Node
+	parentPropertyName string
+	arrayIndex         int
+
+	// Kept only for a path that needs them: see place.go.
+	here  *place
+	found []*place
 }
 
 // NewFilterContext creates a new FilterContext with the given root node
@@ -73,20 +98,20 @@ func NewFilterContext(root *yaml.Node) FilterContext {
 			propertyKeys: make(map[*yaml.Node]*yaml.Node),
 			parentNodes:  make(map[*yaml.Node]*yaml.Node),
 		},
+		position:             position{arrayIndex: -1},
 		pathSegments:         make([]string, 0),
 		pendingPathSegments:  make(map[*yaml.Node]string),
 		pendingPropertyNames: make(map[*yaml.Node]string),
 		root:                 root,
-		arrayIndex:           -1,
 	}
 }
 
 // newFilterContextLazy creates a new FilterContext with lazy allocations
 func newFilterContextLazy(root *yaml.Node) FilterContext {
 	return &filterContext{
+		position:     position{arrayIndex: -1},
 		pathSegments: make([]string, 0),
 		root:         root,
-		arrayIndex:   -1,
 	}
 }
 
@@ -131,6 +156,17 @@ func (fc *filterContext) SetParentPropertyName(name string) {
 
 // Path returns the normalized JSONPath to the current node
 func (fc *filterContext) Path() string {
+	if fc.reads.path {
+		if fc.here == nil {
+			return "$"
+		}
+		if fc.around != fc.here.in || fc.aroundPath == "" {
+			fc.around, fc.aroundPath = fc.here.in, fc.here.in.path()
+		}
+		path := fc.aroundPath + fc.here.segment()
+		charge(fc, len(path))
+		return path
+	}
 	if !fc.pathTrackingActive {
 		return "$"
 	}
@@ -278,7 +314,7 @@ func (fc *filterContext) IndexTrackingEnabled() bool {
 }
 
 func (fc *filterContext) setPropertyKey(key *yaml.Node, value *yaml.Node) {
-	if !fc.propertyTrackingActive {
+	if !fc.propertyTrackingActive || fc.placed {
 		return
 	}
 	if fc.propertyKeys == nil {
@@ -295,7 +331,7 @@ func (fc *filterContext) getPropertyKey(key *yaml.Node) *yaml.Node {
 }
 
 func (fc *filterContext) setParentNode(child *yaml.Node, parent *yaml.Node) {
-	if !fc.parentTrackingActive {
+	if !fc.parentTrackingActive || fc.placed {
 		return
 	}
 	if fc.parentNodes == nil {
@@ -313,25 +349,10 @@ func (fc *filterContext) getParentNode(child *yaml.Node) *yaml.Node {
 
 // Clone creates a shallow copy of the context for nested evaluation
 func (fc *filterContext) Clone() FilterContext {
-	pathCopy := make([]string, len(fc.pathSegments))
-	copy(pathCopy, fc.pathSegments)
-
 	// Share the pending maps - they're cleared on use anyway
-	return &filterContext{
-		_index:                 fc._index,
-		propertyName:           fc.propertyName,
-		parent:                 fc.parent,
-		parentPropertyName:     fc.parentPropertyName,
-		pathSegments:           pathCopy,
-		pendingPathSegments:    fc.pendingPathSegments,
-		pendingPropertyNames:   fc.pendingPropertyNames,
-		root:                   fc.root,
-		arrayIndex:             fc.arrayIndex,
-		parentTrackingActive:   fc.parentTrackingActive,
-		propertyTrackingActive: fc.propertyTrackingActive,
-		pathTrackingActive:     fc.pathTrackingActive,
-		indexTrackingActive:    fc.indexTrackingActive,
-	}
+	clone := *fc
+	clone.pathSegments = append(make([]string, 0, len(fc.pathSegments)), fc.pathSegments...)
+	return &clone
 }
 
 // Helper function to create a normalized path segment for a property name

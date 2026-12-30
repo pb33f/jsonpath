@@ -28,27 +28,49 @@ type spectralBoolExpr struct {
 	op                       token.Token
 	usage                    contextVarUsage
 	usesPropertyNameSelector bool
+	usesParentSelector       bool
 }
 
 func (e *spectralBoolExpr) String() string {
-	if e == nil {
-		return ""
-	}
-	switch e.kind {
-	case spectralBoolValue:
-		return e.value.String()
-	case spectralBoolNot:
-		return "!" + e.left.String()
-	case spectralBoolAnd:
-		return e.left.String() + " && " + e.right.String()
-	case spectralBoolOr:
-		return e.left.String() + " || " + e.right.String()
-	case spectralBoolCompare:
-		return e.left.String() + " " + e.op.String() + " " + e.right.String()
-	case spectralBoolParen:
-		return "(" + e.left.String() + ")"
-	default:
-		return ""
+	var b strings.Builder
+	e.write(&b)
+	return b.String()
+}
+
+func (e *spectralBoolExpr) write(b *strings.Builder) {
+	// Walk along a chain of && or || rather than recurse: it has no length limit.
+	for e != nil {
+		switch e.kind {
+		case spectralBoolValue:
+			b.WriteString(e.value.String())
+			return
+		case spectralBoolNot:
+			b.WriteByte('!')
+			e.left.write(b)
+			return
+		case spectralBoolAnd:
+			e.left.write(b)
+			b.WriteString(" && ")
+			e = e.right
+		case spectralBoolOr:
+			e.left.write(b)
+			b.WriteString(" || ")
+			e = e.right
+		case spectralBoolCompare:
+			e.left.write(b)
+			b.WriteByte(' ')
+			b.WriteString(e.op.String())
+			b.WriteByte(' ')
+			e.right.write(b)
+			return
+		case spectralBoolParen:
+			b.WriteByte('(')
+			e.left.write(b)
+			b.WriteByte(')')
+			return
+		default:
+			return
+		}
 	}
 }
 
@@ -203,41 +225,49 @@ func (p *JSONPath) parseSpectralExpression() (*spectralBoolExpr, error) {
 }
 
 func (p *JSONPath) parseSpectralOr() (*spectralBoolExpr, error) {
-	left, err := p.parseSpectralAnd()
-	if err != nil {
-		return nil, err
-	}
-	for p.spectralNext(token.OR) {
-		p.current++
-		right, err := p.parseSpectralAnd()
-		if err != nil {
-			return nil, err
-		}
-		left = p.spectralBool(spectralBoolOr, left, right, 0)
-	}
-	return left, nil
+	return p.parseSpectralChain(spectralBoolOr, token.OR, (*JSONPath).parseSpectralAnd)
 }
 
 func (p *JSONPath) parseSpectralAnd() (*spectralBoolExpr, error) {
-	left, err := p.parseSpectralUnary()
-	if err != nil {
-		return nil, err
+	return p.parseSpectralChain(spectralBoolAnd, token.AND, (*JSONPath).parseSpectralUnary)
+}
+
+// parseSpectralChain parses operands joined by one operator. The chain nests to
+// the right, as a || (b || c), so that it can be evaluated and written out by
+// walking along it. That gives the same result as nesting to the left.
+func (p *JSONPath) parseSpectralChain(kind spectralBoolKind, operator token.Token, operand func(*JSONPath) (*spectralBoolExpr, error)) (*spectralBoolExpr, error) {
+	expr, err := operand(p)
+	if err != nil || !p.spectralNext(operator) {
+		return expr, err
 	}
-	for p.spectralNext(token.AND) {
+	operands := []*spectralBoolExpr{expr}
+	for p.spectralNext(operator) {
 		p.current++
-		right, err := p.parseSpectralUnary()
-		if err != nil {
+		if expr, err = operand(p); err != nil {
 			return nil, err
 		}
-		left = p.spectralBool(spectralBoolAnd, left, right, 0)
+		operands = append(operands, expr)
 	}
-	return left, nil
+	for i := len(operands) - 2; i >= 0; i-- {
+		expr = p.spectralBool(kind, operands[i], expr, 0)
+	}
+	return expr, nil
+}
+
+// parseNestedSpectral parses an expression that is one level further in, after a
+// '(' or a '!'.
+func (p *JSONPath) parseNestedSpectral(parse func(*JSONPath) (*spectralBoolExpr, error)) (*spectralBoolExpr, error) {
+	if err := p.enter(); err != nil {
+		return nil, err
+	}
+	defer p.leave()
+	return parse(p)
 }
 
 func (p *JSONPath) parseSpectralUnary() (*spectralBoolExpr, error) {
 	if p.spectralNext(token.NOT) {
 		p.current++
-		child, err := p.parseSpectralUnary()
+		child, err := p.parseNestedSpectral((*JSONPath).parseSpectralUnary)
 		if err != nil {
 			return nil, err
 		}
@@ -245,7 +275,7 @@ func (p *JSONPath) parseSpectralUnary() (*spectralBoolExpr, error) {
 	}
 	if p.spectralNext(token.PAREN_LEFT) {
 		p.current++
-		child, err := p.parseSpectralOr()
+		child, err := p.parseNestedSpectral((*JSONPath).parseSpectralOr)
 		if err != nil {
 			return nil, err
 		}
@@ -507,6 +537,7 @@ func (p *JSONPath) spectralBool(kind spectralBoolKind, left, right *spectralBool
 	if left != nil {
 		expr.usage = left.usage
 		expr.usesPropertyNameSelector = left.usesPropertyNameSelector
+		expr.usesParentSelector = left.usesParentSelector
 	}
 	if right != nil {
 		expr.usage.property = expr.usage.property || right.usage.property
@@ -515,6 +546,7 @@ func (p *JSONPath) spectralBool(kind spectralBoolKind, left, right *spectralBool
 		expr.usage.path = expr.usage.path || right.usage.path
 		expr.usage.index = expr.usage.index || right.usage.index
 		expr.usesPropertyNameSelector = expr.usesPropertyNameSelector || right.usesPropertyNameSelector
+		expr.usesParentSelector = expr.usesParentSelector || right.usesParentSelector
 	}
 	return expr
 }
@@ -527,6 +559,7 @@ func (p *JSONPath) spectralValueBool(value *spectralValueExpr) *spectralBoolExpr
 	case spectralValueFunction:
 		value.function.collectContextVarUsage(&expr.usage)
 		expr.usesPropertyNameSelector = value.function.hasPropertyNameReferences()
+		expr.usesParentSelector = value.function.hasParentReferences()
 	}
 	return expr
 }

@@ -1,6 +1,8 @@
 package jsonpath
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"github.com/pb33f/go-yaml"
 	"github.com/pb33f/jsonpath/pkg/jsonpath/config"
@@ -27,16 +29,41 @@ func NewPath(input string, opts ...config.Option) (*JSONPath, error) {
 		}
 	}
 	parser := newParserPrivateWithConfig(tokenizer, tokens, cfg)
-	err := parser.parse()
-	if err != nil {
-		return nil, err
+	if err := parser.parse(); err != nil {
+		// Only the text: a parseError holds on to every token of the path.
+		return nil, errors.New(err.Error())
 	}
 	return parser, nil
 }
 
 // Query evaluates the compiled path against root.
+//
+// It runs until it is finished, and a short path can select a great many nodes:
+// $..*..*..* selects some of them many times over. Use QueryContext for a path
+// that somebody else wrote.
 func (p *JSONPath) Query(root *yaml.Node) []*yaml.Node {
 	return p.ast.Query(root, root)
+}
+
+// QueryContext evaluates the compiled path against root, and gives up when ctx is
+// done. It then returns the error of ctx and no nodes.
+//
+// Running Query in a goroutine and no longer waiting for it is not the same: the
+// goroutine goes on using a processor, and more and more memory.
+func (p *JSONPath) QueryContext(ctx context.Context, root *yaml.Node) (nodes []*yaml.Node, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			end, ok := recovered.(stopped)
+			if !ok {
+				panic(recovered)
+			}
+			nodes, err = nil, end.err
+		}
+	}()
+	return p.ast.evaluate(root, &evaluation{stop: ctx}), nil
 }
 
 // String returns a stable normalized representation of the compiled path.

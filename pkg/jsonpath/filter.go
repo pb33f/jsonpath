@@ -116,17 +116,10 @@ func (a functionArgument) Eval(idx index, node *yaml.Node, root *yaml.Node) reso
 	if a.literal != nil {
 		return resolvedArgument{kind: functionArgTypeLiteral, literal: a.literal}
 	} else if a.filterQuery != nil {
-		result := a.filterQuery.Query(idx, node, root)
-		lits := make([]*literal, len(result))
-		for i, node := range result {
-			lit := nodeToLiteral(node)
-			lits[i] = &lit
+		if a.filterQuery.jsonPathQuery != nil {
+			return absoluteArgument(idx, a.filterQuery.jsonPathQuery, root)
 		}
-		if len(result) != 1 {
-			return resolvedArgument{kind: functionArgTypeNodes, nodes: lits}
-		} else {
-			return resolvedArgument{kind: functionArgTypeLiteral, literal: lits[0]}
-		}
+		return nodesArgument(a.filterQuery.Query(idx, node, root))
 	} else if a.logicalExpr != nil {
 		res := a.logicalExpr.Matches(idx, node, root)
 		return resolvedArgument{kind: functionArgTypeLiteral, literal: &literal{bool: &res}}
@@ -139,6 +132,18 @@ func (a functionArgument) Eval(idx index, node *yaml.Node, root *yaml.Node) reso
 		return resolvedArgument{kind: functionArgTypeLiteral, literal: &res}
 	}
 	return resolvedArgument{}
+}
+
+func nodesArgument(nodes []*yaml.Node) resolvedArgument {
+	lits := make([]*literal, len(nodes))
+	for i, node := range nodes {
+		lit := nodeToLiteral(node)
+		lits[i] = &lit
+	}
+	if len(nodes) != 1 {
+		return resolvedArgument{kind: functionArgTypeNodes, nodes: lits}
+	}
+	return resolvedArgument{kind: functionArgTypeLiteral, literal: lits[0]}
 }
 
 func (a functionArgument) ToString() string {

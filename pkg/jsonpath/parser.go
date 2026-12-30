@@ -1,7 +1,6 @@
 package jsonpath
 
 import (
-	"errors"
 	"fmt"
 	"github.com/pb33f/jsonpath/pkg/jsonpath/config"
 	"github.com/pb33f/jsonpath/pkg/jsonpath/token"
@@ -10,6 +9,12 @@ import (
 )
 
 const MaxSafeFloat int64 = 9007199254740991
+
+// maxNesting is how many levels deep filters, function calls, parentheses and
+// negations may go. The parser and the evaluator both recurse on them, and a
+// goroutine that runs out of stack ends the process. It is the limit that
+// regexp/syntax puts on nested expressions.
+const maxNesting = 1000
 
 type mode int
 
@@ -36,7 +41,84 @@ type JSONPath struct {
 	current     int
 	mode        []mode
 	config      config.Config
-	filterDepth int // tracks nesting depth inside filter expressions
+	filterDepth int   // tracks nesting depth inside filter expressions
+	filtersHere int   // the same, but only as far as the query the current token is in
+	nesting     int   // levels of filter, function, parenthesis and negation around the current token
+	tooDeep     error // set once nesting passes maxNesting, and final
+
+	// What came of each function call and nested filter, by the token it starts
+	// at. Only needed while parsing.
+	functions map[int]outcome[functionExpr]
+	filters   map[int]outcome[selector]
+}
+
+// outcome is the result of parsing one construct, and the token it stopped at.
+type outcome[T any] struct {
+	result *T
+	err    error
+	end    int
+}
+
+// once parses the construct at the current token the first time it is reached
+// and repeats the outcome, failures included, every time after that. The grammar
+// tries a comparison, then a test, then a bare function call over the same
+// tokens, so without it the work multiplies with every level of nesting.
+//
+// It is only for constructs that parse the same way wherever they are reached
+// from, and whose result is never modified afterwards.
+func once[T any](p *JSONPath, seen *map[int]outcome[T], parse func(*JSONPath) (*T, error)) (*T, error) {
+	start := p.current
+	if known, ok := (*seen)[start]; ok {
+		p.current = known.end
+		return known.result, known.err
+	}
+	result, err := parse(p)
+	if *seen == nil {
+		*seen = make(map[int]outcome[T])
+	}
+	(*seen)[start] = outcome[T]{result: result, err: err, end: p.current}
+	return result, err
+}
+
+// enter counts one more level of nesting, and fails when that is one too many.
+// Every enter that succeeds is paired with a leave.
+func (p *JSONPath) enter() error {
+	if p.tooDeep == nil && p.nesting >= maxNesting {
+		p.tooDeep = p.parseFailure(&p.tokens[p.current], fmt.Sprintf("nested more than %d levels deep", maxNesting))
+	}
+	if p.tooDeep != nil {
+		return p.tooDeep
+	}
+	p.nesting++
+	return nil
+}
+
+func (p *JSONPath) leave() {
+	p.nesting--
+}
+
+// parseError is a failure to parse. Most are never seen, because they only rule
+// out one reading before the next is tried, and the text quotes the whole path,
+// so it is put together when somebody asks for it.
+type parseError struct {
+	tokenizer *token.Tokenizer
+	target    token.TokenInfo
+	atEnd     bool
+	msg       string
+
+	// set when neither reading of a basic expression worked
+	testErr, comparisonErr error
+}
+
+func (e *parseError) Error() string {
+	msg := e.msg
+	if e.testErr != nil {
+		msg = fmt.Sprintf("could not parse query: expected either testExpr [err: %s] or comparisonExpr: [err: %s]", e.testErr, e.comparisonErr)
+	}
+	if e.atEnd {
+		return e.tokenizer.ErrorString(nil, msg)
+	}
+	return e.tokenizer.ErrorString(&e.target, msg)
 }
 
 // newParserPrivate creates a new JSONPath with the given tokens.
@@ -45,7 +127,13 @@ func newParserPrivate(tokenizer *token.Tokenizer, tokens []token.TokenInfo, opts
 }
 
 func newParserPrivateWithConfig(tokenizer *token.Tokenizer, tokens []token.TokenInfo, cfg config.Config) *JSONPath {
-	return &JSONPath{tokenizer, tokens, jsonPathAST{lazyContextTracking: cfg.LazyContextTrackingEnabled(), jsonPathPlus: cfg.JSONPathPlusEnabled()}, 0, []mode{modeNormal}, cfg, 0}
+	return &JSONPath{
+		tokenizer: tokenizer,
+		tokens:    tokens,
+		ast:       jsonPathAST{lazyContextTracking: cfg.LazyContextTrackingEnabled(), jsonPathPlus: cfg.JSONPathPlusEnabled()},
+		mode:      []mode{modeNormal},
+		config:    cfg,
+	}
 }
 
 // parse parses the JSONPath tokens and returns the root node of the AST.
@@ -60,9 +148,13 @@ func (p *JSONPath) parse() error {
 		return p.parseFailure(&p.tokens[p.current], "expected '$'")
 	}
 	p.current++
+	defer func() { p.functions, p.filters = nil, nil }()
 
 	for p.current < len(p.tokens) {
 		segment, err := p.parseSegment()
+		if p.tooDeep != nil {
+			return p.tooDeep
+		}
 		if err != nil {
 			return err
 		}
@@ -72,7 +164,10 @@ func (p *JSONPath) parse() error {
 }
 
 func (p *JSONPath) parseFailure(target *token.TokenInfo, msg string) error {
-	return errors.New(p.tokenizer.ErrorString(target, msg))
+	if target == nil {
+		return &parseError{tokenizer: p.tokenizer, atEnd: true, msg: msg}
+	}
+	return &parseError{tokenizer: p.tokenizer, target: *target, msg: msg}
 }
 
 // peek returns true if the upcoming token matches the given token type.
@@ -362,15 +457,29 @@ func (p *JSONPath) parseFilterSelector() (*selector, error) {
 	if p.tokens[p.current].Token != token.FILTER {
 		return nil, p.parseFailure(&p.tokens[p.current], "expected '?'")
 	}
+	if p.filterDepth == 0 {
+		// Nothing goes back over a filter that is not inside another one.
+		return p.parseFilter()
+	}
+	return once(p, &p.filters, (*JSONPath).parseFilter)
+}
+
+func (p *JSONPath) parseFilter() (*selector, error) {
+	if err := p.enter(); err != nil {
+		return nil, err
+	}
+	defer p.leave()
 	p.current++
+	deep := p.filtersHere >= 2
 	p.filterDepth++
-	defer func() { p.filterDepth-- }()
+	p.filtersHere++
+	defer func() { p.filterDepth--; p.filtersHere-- }()
 	if config.SpectralCompatibilityEnabled(p.config) {
 		expr, err := p.parseSpectralExpression()
 		if err != nil {
 			return nil, err
 		}
-		return &selector{kind: selectorSubKindFilter, filter: filterSelector{spectralExpression: expr}}, nil
+		return &selector{kind: selectorSubKindFilter, filter: filterSelector{spectralExpression: expr}, deep: deep}, nil
 	}
 
 	expr, err := p.parseLogicalOrExpr()
@@ -378,7 +487,7 @@ func (p *JSONPath) parseFilterSelector() (*selector, error) {
 		return nil, err
 	}
 
-	return &selector{kind: selectorSubKindFilter, filter: filterSelector{expression: expr}}, nil
+	return &selector{kind: selectorSubKindFilter, filter: filterSelector{expression: expr}, deep: deep}, nil
 }
 
 func (p *JSONPath) parseLogicalOrExpr() (*logicalOrExpr, error) {
@@ -419,6 +528,25 @@ func (p *JSONPath) parseLogicalAndExpr() (*logicalAndExpr, error) {
 	return &expr, nil
 }
 
+// parseParenthesized parses the logical expression after a '('.
+func (p *JSONPath) parseParenthesized() (*logicalOrExpr, error) {
+	if err := p.enter(); err != nil {
+		return nil, err
+	}
+	defer p.leave()
+	return p.parseLogicalOrExpr()
+}
+
+// parseNegated parses what a '!' applies to, which is the next term alone and
+// not the && or || that may follow it.
+func (p *JSONPath) parseNegated() (*basicExpr, error) {
+	if err := p.enter(); err != nil {
+		return nil, err
+	}
+	defer p.leave()
+	return p.parseBasicExpr()
+}
+
 func (p *JSONPath) parseBasicExpr() (*basicExpr, error) {
 	//basic-expr          = paren-expr /
 	//	                    comparison-expr /
@@ -427,20 +555,20 @@ func (p *JSONPath) parseBasicExpr() (*basicExpr, error) {
 	switch p.tokens[p.current].Token {
 	case token.NOT:
 		p.current++
-		expr, err := p.parseLogicalOrExpr()
+		term, err := p.parseNegated()
 		if err != nil {
 			return nil, err
 		}
-		// Inspect if the expr is topped by a parenExpr -- if so we can simplify
-		if len(expr.expressions) == 1 && len(expr.expressions[0].expressions) == 1 && expr.expressions[0].expressions[0].parenExpr != nil {
-			child := expr.expressions[0].expressions[0].parenExpr
-			child.not = !child.not
-			return &basicExpr{parenExpr: child}, nil
+		// Inspect if the term is a parenExpr -- if so we can simplify
+		if term.parenExpr != nil {
+			term.parenExpr.not = !term.parenExpr.not
+			return term, nil
 		}
+		expr := &logicalOrExpr{expressions: []*logicalAndExpr{{expressions: []*basicExpr{term}}}}
 		return &basicExpr{parenExpr: &parenExpr{not: true, expr: expr}}, nil
 	case token.PAREN_LEFT:
 		p.current++
-		expr, err := p.parseLogicalOrExpr()
+		expr, err := p.parseParenthesized()
 		if err != nil {
 			return nil, err
 		}
@@ -461,7 +589,7 @@ func (p *JSONPath) parseBasicExpr() (*basicExpr, error) {
 		return &basicExpr{testExpr: testExpr}, nil
 	}
 	p.current = prevCurrent
-	return nil, p.parseFailure(&p.tokens[p.current], fmt.Sprintf("could not parse query: expected either testExpr [err: %s] or comparisonExpr: [err: %s]", testErr.Error(), comparisonErr.Error()))
+	return nil, &parseError{tokenizer: p.tokenizer, target: p.tokens[p.current], testErr: testErr, comparisonErr: comparisonErr}
 }
 
 func (p *JSONPath) parseComparisonExpr() (*comparisonExpr, error) {
@@ -509,7 +637,13 @@ func (p *JSONPath) parseComparable() (*comparable, error) {
 	if literal, err := p.parseLiteral(); err == nil {
 		return &comparable{literal: literal}, nil
 	}
-	if funcExpr, err := p.parseFunctionExpr(); err == nil {
+	if p.next(token.FUNCTION) {
+		funcExpr, err := p.parseFunctionExpr()
+		if err != nil {
+			// The call's '(' is open, so no reading of the tokens that follow
+			// can be complete.
+			return nil, p.parseFailure(&p.tokens[p.current], "expected literal or query")
+		}
 		if funcExpr.funcType == functionTypeMatch {
 			return nil, p.parseFailure(&p.tokens[p.current], "match result cannot be compared")
 		} else if funcExpr.funcType == functionTypeSearch {
@@ -524,7 +658,10 @@ func (p *JSONPath) parseComparable() (*comparable, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &comparable{singularQuery: &singularQuery{absQuery: &absQuery{segments: query.segments}}}, nil
+		return &comparable{singularQuery: &singularQuery{absQuery: &absQuery{
+			segments:            query.segments,
+			lazyContextTracking: p.config.LazyContextTrackingEnabled(),
+		}}}, nil
 	case token.CURRENT:
 		p.current++
 		query, err := p.parseSingleQuery()
@@ -540,7 +677,10 @@ func (p *JSONPath) parseComparable() (*comparable, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &comparable{singularQuery: &singularQuery{absQuery: &absQuery{segments: query.segments}}}, nil
+		return &comparable{singularQuery: &singularQuery{absQuery: &absQuery{
+			segments:            query.segments,
+			lazyContextTracking: p.config.LazyContextTrackingEnabled(),
+		}}}, nil
 
 	default:
 		// Check for JSONPath Plus context variables
@@ -569,6 +709,15 @@ func (p *JSONPath) parseQuery() (*jsonPathAST, error) {
 	return &query, nil
 }
 
+// parseAbsoluteQuery parses the query after a $ in a filter. It runs once, however
+// many filters are around it, so they do not make a filter in it a deep one.
+func (p *JSONPath) parseAbsoluteQuery() (*jsonPathAST, error) {
+	around := p.filtersHere
+	p.filtersHere = 0
+	defer func() { p.filtersHere = around }()
+	return p.parseQuery()
+}
+
 func (p *JSONPath) parseTestExpr() (*testExpr, error) {
 	//test-expr           = [logical-not-op S]
 	//                  (filter-query / ; existence/non-existence
@@ -591,7 +740,7 @@ func (p *JSONPath) parseTestExpr() (*testExpr, error) {
 		return &testExpr{filterQuery: &filterQuery{relQuery: &relQuery{segments: query.segments}}, not: not}, nil
 	case token.ROOT:
 		p.current++
-		query, err := p.parseQuery()
+		query, err := p.parseAbsoluteQuery()
 		if err != nil {
 			return nil, err
 		}
@@ -623,6 +772,14 @@ func (p *JSONPath) parseFunctionExpr() (*functionExpr, error) {
 	if p.tokens[p.current].Token != token.FUNCTION {
 		return nil, p.parseFailure(&p.tokens[p.current], "expected function")
 	}
+	return once(p, &p.functions, (*JSONPath).parseFunctionCall)
+}
+
+func (p *JSONPath) parseFunctionCall() (*functionExpr, error) {
+	if err := p.enter(); err != nil {
+		return nil, err
+	}
+	defer p.leave()
 	functionName := p.tokens[p.current].Literal
 	if p.current+1 >= len(p.tokens) || p.tokens[p.current+1].Token != token.PAREN_LEFT {
 		return nil, p.parseFailure(&p.tokens[p.current], "expected '(' after function")
@@ -745,7 +902,7 @@ func (p *JSONPath) parseFunctionArgument(single bool) (*functionArgument, error)
 		if single {
 			query, err = p.parseSingleQuery()
 		} else {
-			query, err = p.parseQuery()
+			query, err = p.parseAbsoluteQuery()
 		}
 		if err != nil {
 			return nil, err
@@ -762,9 +919,12 @@ func (p *JSONPath) parseFunctionArgument(single bool) (*functionArgument, error)
 		return &functionArgument{contextVar: &contextVariable{kind: varKind}}, nil
 	}
 
+	start := p.current
 	if expr, err := p.parseLogicalOrExpr(); err == nil {
 		return &functionArgument{logicalExpr: expr}, nil
 	}
+	// Go back to where the argument starts: a function is all of it or none.
+	p.current = start
 	if funcExpr, err := p.parseFunctionExpr(); err == nil {
 		return &functionArgument{functionExpr: funcExpr}, nil
 	}
@@ -779,20 +939,18 @@ func (p *JSONPath) parseLiteral() (*literal, error) {
 		p.current++
 		return &literal{string: &lit}, nil
 	case token.INTEGER:
-		lit := p.tokens[p.current].Literal
-		p.current++
-		i, err := strconv.Atoi(lit)
+		i, err := strconv.Atoi(p.tokens[p.current].Literal)
 		if err != nil {
 			return nil, p.parseFailure(&p.tokens[p.current], "expected integer")
 		}
+		p.current++
 		return &literal{integer: &i}, nil
 	case token.FLOAT:
-		lit := p.tokens[p.current].Literal
-		p.current++
-		f, err := strconv.ParseFloat(lit, 64)
+		f, err := strconv.ParseFloat(p.tokens[p.current].Literal, 64)
 		if err != nil {
 			return nil, p.parseFailure(&p.tokens[p.current], "expected float")
 		}
+		p.current++
 		return &literal{float64: &f}, nil
 	case token.TRUE:
 		p.current++

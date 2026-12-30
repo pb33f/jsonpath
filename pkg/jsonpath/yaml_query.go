@@ -51,6 +51,11 @@ func (i *_index) getParentNode(child *yaml.Node) *yaml.Node {
 var _ Evaluator = jsonPathAST{}
 
 func (q jsonPathAST) Query(current *yaml.Node, root *yaml.Node) []*yaml.Node {
+	return q.evaluate(root, nil)
+}
+
+// evaluate runs the query in a context of its own, as part of run if there is one.
+func (q jsonPathAST) evaluate(root *yaml.Node, run *evaluation) []*yaml.Node {
 	if root.Kind == yaml.DocumentNode && len(root.Content) == 1 {
 		root = root.Content[0]
 	}
@@ -62,15 +67,23 @@ func (q jsonPathAST) Query(current *yaml.Node, root *yaml.Node) []*yaml.Node {
 		ctx = NewFilterContext(root)
 	}
 
-	if q.hasParentReferences() {
+	climbs := q.hasParentReferences()
+	if climbs {
 		ctx.EnableParentTracking()
 	}
 	usage := q.contextVarUsage()
 	if usage.parent {
 		ctx.EnableParentTracking()
 	}
+	readsPropertyNames := q.hasPropertyNameReferences()
+	if fc, ok := ctx.(*filterContext); ok {
+		fc.run = run
+		fc.reads = usage
+		fc.keyed = readsPropertyNames || fc.ParentTrackingEnabled()
+		fc.placed = usage.path || usage.parentProperty || readsPropertyNames || climbs
+	}
 	if q.lazyContextTracking {
-		if usage.property || usage.parentProperty || q.hasPropertyNameReferences() {
+		if usage.property || usage.parentProperty || readsPropertyNames {
 			enablePropertyTracking(ctx)
 		}
 		if usage.path || usage.parentProperty {
@@ -85,17 +98,7 @@ func (q jsonPathAST) Query(current *yaml.Node, root *yaml.Node) []*yaml.Node {
 		enableIndexTracking(ctx)
 	}
 
-	result := make([]*yaml.Node, 0)
-	result = append(result, root)
-
-	for _, segment := range q.segments {
-		newValue := []*yaml.Node{}
-		for _, value := range result {
-			newValue = append(newValue, segment.Query(ctx, value, root)...)
-		}
-		result = newValue
-	}
-	return result
+	return follow(ctx, q.segments, root, root)
 }
 
 func (q jsonPathAST) isSingular() bool {
@@ -119,6 +122,7 @@ func (q jsonPathAST) getSegmentInfo() ([]SegmentInfo, error) {
 	return result, nil
 }
 
+// hasParentReferences reports whether the query goes up with ^.
 func (q jsonPathAST) hasParentReferences() bool {
 	for _, seg := range q.segments {
 		if seg.hasParentReferences() {
@@ -159,7 +163,7 @@ func (s *selector) hasParentReferences() bool {
 
 func (f *filterSelector) hasParentReferences() bool {
 	if f.spectralExpression != nil {
-		return f.spectralExpression.usage.parent
+		return f.spectralExpression.usesParentSelector
 	}
 	if f.expression != nil {
 		return f.expression.hasParentReferences()
@@ -209,29 +213,43 @@ func (e *comparisonExpr) hasParentReferences() bool {
 }
 
 func (c *comparable) hasParentReferences() bool {
-	if c.contextVar != nil && c.contextVar.kind == contextVarParent {
+	if c.singularQuery != nil && c.singularQuery.relQuery.hasParentReferences() {
 		return true
 	}
-	if c.singularQuery != nil {
-		if c.singularQuery.relQuery != nil {
-			for _, seg := range c.singularQuery.relQuery.segments {
-				if seg.hasParentReferences() {
-					return true
-				}
-			}
+	return c.functionExpr.hasParentReferences()
+}
+
+func (e *testExpr) hasParentReferences() bool {
+	return e.filterQuery.hasParentReferences() || e.functionExpr.hasParentReferences()
+}
+
+func (e *functionExpr) hasParentReferences() bool {
+	if e == nil {
+		return false
+	}
+	for _, arg := range e.args {
+		if arg.filterQuery.hasParentReferences() || arg.functionExpr.hasParentReferences() {
+			return true
+		}
+		if arg.logicalExpr != nil && arg.logicalExpr.hasParentReferences() {
+			return true
 		}
 	}
 	return false
 }
 
-func (e *testExpr) hasParentReferences() bool {
-	if e.filterQuery != nil {
-		if e.filterQuery.relQuery != nil {
-			for _, seg := range e.filterQuery.relQuery.segments {
-				if seg.hasParentReferences() {
-					return true
-				}
-			}
+// hasParentReferences leaves out absolute queries, which have a context of their own.
+func (q *filterQuery) hasParentReferences() bool {
+	return q != nil && q.relQuery.hasParentReferences()
+}
+
+func (q *relQuery) hasParentReferences() bool {
+	if q == nil {
+		return false
+	}
+	for _, seg := range q.segments {
+		if seg.hasParentReferences() {
+			return true
 		}
 	}
 	return false
@@ -263,27 +281,33 @@ func enableIndexTracking(ctx FilterContext) {
 }
 
 func (s segment) Query(idx index, value *yaml.Node, root *yaml.Node) []*yaml.Node {
+	charge(idx, 1)
 	switch s.kind {
 	case segmentKindChild:
 		return s.child.Query(idx, value, root)
 	case segmentKindDescendant:
-		var result = []*yaml.Node{}
-		descendApply(value, func(child *yaml.Node) {
-			result = append(result, s.descendant.Query(idx, child, root)...)
-		})
-		result = unique(result)
-		return result
+		return s.descend(idx, value, root)
 	case segmentKindProperyName:
-		found := idx.getPropertyKey(value)
-		if found != nil {
+		if places := placing(idx); places != nil {
+			if name, ok := places.here.propertyName(); ok {
+				return []*yaml.Node{places.at(name)}
+			}
+			return []*yaml.Node{}
+		}
+		if found := idx.getPropertyKey(value); found != nil {
 			return []*yaml.Node{found}
 		}
 		return []*yaml.Node{}
 	case segmentKindRecursivePropertyName:
 		return recursivePropertyNames(idx, value)
 	case segmentKindParent:
-		parent := idx.getParentNode(value)
-		if parent != nil {
+		if places := placing(idx); places != nil {
+			if here := places.here; here != nil && !here.key {
+				return []*yaml.Node{places.at(here.in)}
+			}
+			return []*yaml.Node{}
+		}
+		if parent := idx.getParentNode(value); parent != nil {
 			return []*yaml.Node{parent}
 		}
 		return []*yaml.Node{}
@@ -291,58 +315,14 @@ func (s segment) Query(idx index, value *yaml.Node, root *yaml.Node) []*yaml.Nod
 	panic("no segment type")
 }
 
-func recursivePropertyNames(idx index, value *yaml.Node) []*yaml.Node {
-	var result []*yaml.Node
-	if current := idx.getPropertyKey(value); current != nil {
-		result = append(result, current)
-	}
-	var walk func(*yaml.Node)
-	walk = func(node *yaml.Node) {
-		if node == nil {
-			return
-		}
-		switch node.Kind {
-		case yaml.MappingNode:
-			for i := 0; i+1 < len(node.Content); i += 2 {
-				key, child := node.Content[i], node.Content[i+1]
-				idx.setPropertyKey(key, node)
-				idx.setPropertyKey(child, key)
-				result = append(result, key)
-				walk(child)
-			}
-		case yaml.SequenceNode:
-			for _, child := range node.Content {
-				walk(child)
-			}
-		}
-	}
-	walk(value)
-	return result
-}
-
-func unique(nodes []*yaml.Node) []*yaml.Node {
-	res := make([]*yaml.Node, 0)
-	seen := make(map[*yaml.Node]bool)
-	for _, node := range nodes {
-		if _, ok := seen[node]; !ok {
-			res = append(res, node)
-			seen[node] = true
-		}
-	}
-	return res
-}
-
 func (s innerSegment) Query(idx index, value *yaml.Node, root *yaml.Node) []*yaml.Node {
 	result := []*yaml.Node{}
 	trackParents := parentTrackingEnabled(idx)
+	places := placing(idx)
+	charge(idx, 1+len(value.Content))
 
 	switch s.kind {
 	case segmentDotWildcard:
-		var inheritedPending string
-		if fc, ok := idx.(FilterContext); ok {
-			inheritedPending = fc.GetAndClearPendingPathSegment(value)
-		}
-
 		switch value.Kind {
 		case yaml.MappingNode:
 			for i, child := range value.Content {
@@ -353,11 +333,7 @@ func (s innerSegment) Query(idx index, value *yaml.Node, root *yaml.Node) []*yam
 					if trackParents {
 						idx.setParentNode(child, value)
 					}
-					if fc, ok := idx.(FilterContext); ok {
-						thisSegment := normalizePathSegment(keyNode.Value)
-						fc.SetPendingPathSegment(child, inheritedPending+thisSegment)
-						fc.SetPendingPropertyName(child, keyNode.Value)
-					}
+					places.member(keyNode, child)
 					result = append(result, child)
 				}
 			}
@@ -366,22 +342,13 @@ func (s innerSegment) Query(idx index, value *yaml.Node, root *yaml.Node) []*yam
 				if trackParents {
 					idx.setParentNode(child, value)
 				}
-				if fc, ok := idx.(FilterContext); ok {
-					thisSegment := normalizeIndexSegment(i)
-					fc.SetPendingPathSegment(child, inheritedPending+thisSegment)
-					fc.SetPendingPropertyName(child, strconv.Itoa(i))
-				}
+				places.element(i, child)
 				result = append(result, child)
 			}
 		}
 		return result
 	case segmentDotMemberName:
 		if value.Kind == yaml.MappingNode {
-			var inheritedPending string
-			if fc, ok := idx.(FilterContext); ok {
-				inheritedPending = fc.GetAndClearPendingPathSegment(value)
-			}
-
 			for i := 0; i < len(value.Content); i += 2 {
 				key := value.Content[i]
 				val := value.Content[i+1]
@@ -392,15 +359,7 @@ func (s innerSegment) Query(idx index, value *yaml.Node, root *yaml.Node) []*yam
 					if trackParents {
 						idx.setParentNode(val, value)
 					}
-					if fc, ok := idx.(FilterContext); ok {
-						thisSegment := normalizePathSegment(key.Value)
-						if inheritedPending != "" {
-							fc.SetPendingPathSegment(val, inheritedPending+thisSegment)
-						} else {
-							fc.PushPathSegment(thisSegment)
-						}
-						fc.SetPropertyName(key.Value)
-					}
+					places.member(key, val)
 					result = append(result, val)
 					break
 				}
@@ -419,19 +378,15 @@ func (s innerSegment) Query(idx index, value *yaml.Node, root *yaml.Node) []*yam
 }
 
 func (s selector) Query(idx index, value *yaml.Node, root *yaml.Node) []*yaml.Node {
+	charge(idx, 1+len(value.Content))
 	trackParents := parentTrackingEnabled(idx)
-	fc, hasFc := idx.(FilterContext)
+	places := placing(idx)
 
 	switch s.kind {
 	case selectorSubKindName:
 		if value.Kind != yaml.MappingNode {
 			return nil
 		}
-		var inheritedPending string
-		if hasFc {
-			inheritedPending = fc.GetAndClearPendingPathSegment(value)
-		}
-
 		var key string
 		for i, child := range value.Content {
 			if i%2 == 0 {
@@ -444,15 +399,7 @@ func (s selector) Query(idx index, value *yaml.Node, root *yaml.Node) []*yaml.No
 				if trackParents {
 					idx.setParentNode(child, value)
 				}
-				if hasFc {
-					thisSegment := normalizePathSegment(key)
-					if inheritedPending != "" {
-						fc.SetPendingPathSegment(child, inheritedPending+thisSegment)
-					} else {
-						fc.PushPathSegment(thisSegment)
-					}
-					fc.SetPropertyName(key)
-				}
+				places.member(value.Content[i-1], child)
 				return []*yaml.Node{child}
 			}
 		}
@@ -467,9 +414,8 @@ func (s selector) Query(idx index, value *yaml.Node, root *yaml.Node) []*yaml.No
 					if trackParents {
 						idx.setParentNode(child, value)
 					}
-					if hasFc && s.spectral {
-						fc.SetPropertyName(keyStr)
-					}
+					places.member(value.Content[i], child)
+					places.numbered(s.spectral)
 					return []*yaml.Node{child}
 				}
 			}
@@ -481,11 +427,6 @@ func (s selector) Query(idx index, value *yaml.Node, root *yaml.Node) []*yaml.No
 		if s.index >= int64(len(value.Content)) || s.index < -int64(len(value.Content)) {
 			return nil
 		}
-		var inheritedPending string
-		if hasFc {
-			inheritedPending = fc.GetAndClearPendingPathSegment(value)
-		}
-
 		var child *yaml.Node
 		var actualIndex int
 		if s.index < 0 {
@@ -498,34 +439,16 @@ func (s selector) Query(idx index, value *yaml.Node, root *yaml.Node) []*yaml.No
 		if trackParents {
 			idx.setParentNode(child, value)
 		}
-		if hasFc {
-			thisSegment := normalizeIndexSegment(actualIndex)
-			if inheritedPending != "" {
-				fc.SetPendingPathSegment(child, inheritedPending+thisSegment)
-			} else {
-				fc.PushPathSegment(thisSegment)
-			}
-			if s.spectral {
-				fc.SetPropertyName(strconv.Itoa(actualIndex))
-			}
-		}
+		places.element(actualIndex, child)
+		places.numbered(s.spectral)
 		return []*yaml.Node{child}
 	case selectorSubKindWildcard:
-		var inheritedPending string
-		if hasFc {
-			inheritedPending = fc.GetAndClearPendingPathSegment(value)
-		}
-
 		if value.Kind == yaml.SequenceNode {
 			for i, child := range value.Content {
 				if trackParents {
 					idx.setParentNode(child, value)
 				}
-				if hasFc {
-					thisSegment := normalizeIndexSegment(i)
-					fc.SetPendingPathSegment(child, inheritedPending+thisSegment)
-					fc.SetPendingPropertyName(child, strconv.Itoa(i))
-				}
+				places.element(i, child)
 			}
 			return value.Content
 		} else if value.Kind == yaml.MappingNode {
@@ -538,11 +461,7 @@ func (s selector) Query(idx index, value *yaml.Node, root *yaml.Node) []*yaml.No
 					if trackParents {
 						idx.setParentNode(child, value)
 					}
-					if hasFc {
-						thisSegment := normalizePathSegment(keyNode.Value)
-						fc.SetPendingPathSegment(child, inheritedPending+thisSegment)
-						fc.SetPendingPropertyName(child, keyNode.Value)
-					}
+					places.member(keyNode, child)
 					result = append(result, child)
 				}
 			}
@@ -556,11 +475,6 @@ func (s selector) Query(idx index, value *yaml.Node, root *yaml.Node) []*yaml.No
 		if len(value.Content) == 0 {
 			return nil
 		}
-		var inheritedPending string
-		if hasFc {
-			inheritedPending = fc.GetAndClearPendingPathSegment(value)
-		}
-
 		step := int64(1)
 		if s.slice.step != nil {
 			step = *s.slice.step
@@ -579,11 +493,7 @@ func (s selector) Query(idx index, value *yaml.Node, root *yaml.Node) []*yaml.No
 				if trackParents {
 					idx.setParentNode(child, value)
 				}
-				if hasFc {
-					thisSegment := normalizeIndexSegment(int(i))
-					fc.SetPendingPathSegment(child, inheritedPending+thisSegment)
-					fc.SetPendingPropertyName(child, strconv.Itoa(int(i)))
-				}
+				places.element(int(i), child)
 				result = append(result, child)
 			}
 		} else {
@@ -592,11 +502,7 @@ func (s selector) Query(idx index, value *yaml.Node, root *yaml.Node) []*yaml.No
 				if trackParents {
 					idx.setParentNode(child, value)
 				}
-				if hasFc {
-					thisSegment := normalizeIndexSegment(int(i))
-					fc.SetPendingPathSegment(child, inheritedPending+thisSegment)
-					fc.SetPendingPropertyName(child, strconv.Itoa(int(i)))
-				}
+				places.element(int(i), child)
 				result = append(result, child)
 			}
 		}
@@ -604,17 +510,12 @@ func (s selector) Query(idx index, value *yaml.Node, root *yaml.Node) []*yaml.No
 		return result
 	case selectorSubKindFilter:
 		var result []*yaml.Node
-		var parentPropName string
-		var pushedPendingSegment bool
-		if hasFc {
-			if pendingPropName := fc.GetAndClearPendingPropertyName(value); pendingPropName != "" {
-				parentPropName = pendingPropName
-			} else {
-				parentPropName = fc.PropertyName()
-			}
-			if pendingSeg := fc.GetAndClearPendingPathSegment(value); pendingSeg != "" {
-				fc.PushPathSegment(pendingSeg)
-				pushedPendingSegment = true
+		fc, _ := idx.(*filterContext)
+		var here *place
+		if places != nil {
+			here = places.here
+			if places.reads.parentProperty {
+				places.SetParentPropertyName(here.property())
 			}
 		}
 		switch value.Kind {
@@ -628,20 +529,20 @@ func (s selector) Query(idx index, value *yaml.Node, root *yaml.Node) []*yaml.No
 					idx.setParentNode(valueNode, value)
 				}
 
-				if hasFc {
-					fc.SetParentPropertyName(parentPropName)
+				if fc != nil {
 					fc.SetPropertyName(keyNode.Value)
 					fc.SetParent(value)
 					fc.SetIndex(-1)
-					fc.PushPathSegment(normalizePathSegment(keyNode.Value))
+				}
+				if places != nil {
+					places.here = &place{in: here, node: valueNode, name: keyNode}
 				}
 
-				if s.filter.Matches(idx, valueNode, root) {
+				if s.matches(idx, valueNode, root) {
 					result = append(result, valueNode)
-				}
-
-				if hasFc {
-					fc.PopPathSegment()
+					if places != nil {
+						places.at(places.here)
+					}
 				}
 			}
 		case yaml.SequenceNode:
@@ -650,27 +551,25 @@ func (s selector) Query(idx index, value *yaml.Node, root *yaml.Node) []*yaml.No
 					idx.setParentNode(child, value)
 				}
 
-				if hasFc {
-					fc.SetParentPropertyName(parentPropName)
+				if fc != nil {
 					fc.SetPropertyName(strconv.Itoa(i))
 					fc.SetParent(value)
 					fc.SetIndex(i)
-					fc.PushPathSegment(normalizeIndexSegment(i))
+				}
+				if places != nil {
+					places.here = &place{in: here, node: child, index: i}
 				}
 
-				if s.filter.Matches(idx, child, root) {
+				if s.matches(idx, child, root) {
 					result = append(result, child)
-				}
-
-				if hasFc {
-					fc.PopPathSegment()
+					if places != nil {
+						places.at(places.here)
+					}
 				}
 			}
 		}
-		if pushedPendingSegment {
-			if hasFc {
-				fc.PopPathSegment()
-			}
+		if places != nil {
+			places.here = here
 		}
 		return result
 	}
@@ -722,6 +621,7 @@ func (s filterSelector) Matches(idx index, node *yaml.Node, root *yaml.Node) boo
 
 func (e logicalOrExpr) Matches(idx index, node *yaml.Node, root *yaml.Node) bool {
 	for _, expr := range e.expressions {
+		charge(idx, 1+len(expr.expressions))
 		if expr.Matches(idx, node, root) {
 			return true
 		}
@@ -756,6 +656,9 @@ func (e basicExpr) Matches(idx index, node *yaml.Node, root *yaml.Node) bool {
 func (e comparisonExpr) Matches(idx index, node *yaml.Node, root *yaml.Node) bool {
 	leftValue := e.left.Evaluate(idx, node, root)
 	rightValue := e.right.Evaluate(idx, node, root)
+	if leftValue.node != nil && rightValue.node != nil {
+		charge(idx, workBetweenChecks) // comparing them may go through all of the document
+	}
 
 	switch e.op {
 	case equalTo:
@@ -781,11 +684,9 @@ func (e testExpr) Matches(idx index, node *yaml.Node, root *yaml.Node) bool {
 		result = len(e.filterQuery.Query(idx, node, root)) > 0
 	} else if e.functionExpr != nil {
 		funcResult := e.functionExpr.Evaluate(idx, node, root)
-		if funcResult.bool != nil {
-			result = *funcResult.bool
-		} else if funcResult.null == nil {
-			result = true
-		}
+		// match() and search() of anything but two strings say nothing, which is
+		// not a match.
+		result = funcResult.bool != nil && *funcResult.bool
 	}
 	if e.not {
 		return !result
@@ -798,31 +699,19 @@ func (q filterQuery) Query(idx index, node *yaml.Node, root *yaml.Node) []*yaml.
 		return q.relQuery.Query(idx, node, root)
 	}
 	if q.jsonPathQuery != nil {
-		return q.jsonPathQuery.Query(node, root)
+		return absoluteNodes(idx, q.jsonPathQuery, root)
 	}
 	return nil
 }
 
 func (q relQuery) Query(idx index, node *yaml.Node, root *yaml.Node) []*yaml.Node {
-	result := []*yaml.Node{node}
-	for _, seg := range q.segments {
-		var newResult []*yaml.Node
-		for _, value := range result {
-			newResult = append(newResult, seg.Query(idx, value, root)...)
-		}
-		result = newResult
+	fc, ok := idx.(*filterContext)
+	if !ok {
+		return follow(idx, q.segments, node, root)
 	}
-	return result
-}
-
-func (q absQuery) Query(idx index, node *yaml.Node, root *yaml.Node) []*yaml.Node {
-	result := []*yaml.Node{root}
-	for _, seg := range q.segments {
-		var newResult []*yaml.Node
-		for _, value := range result {
-			newResult = append(newResult, seg.Query(idx, value, root)...)
-		}
-		result = newResult
-	}
+	// What the query finds is not where the filter around it is.
+	from := fc.position
+	result := follow(idx, q.segments, node, root)
+	fc.position = from
 	return result
 }

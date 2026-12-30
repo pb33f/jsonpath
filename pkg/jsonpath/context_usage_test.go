@@ -244,28 +244,13 @@ func TestCollectContextVarUsageCoversBranches(t *testing.T) {
 	}
 }
 
-func TestDescendApplyAndDescendantSegmentQuery(t *testing.T) {
-	calls := 0
-	descendApply(nil, func(*yaml.Node) {
-		calls++
-	})
-	if calls != 0 {
-		t.Fatalf("expected no callback calls for nil root")
-	}
-
+func TestDescendantSegmentQueryWithoutAContext(t *testing.T) {
 	root := &yaml.Node{Kind: yaml.MappingNode, Content: []*yaml.Node{
 		{Kind: yaml.ScalarNode, Value: "a"},
 		{Kind: yaml.SequenceNode, Content: []*yaml.Node{
 			{Kind: yaml.ScalarNode, Value: "x"},
 		}},
 	}}
-	descendApply(root, func(*yaml.Node) {
-		calls++
-	})
-	if calls < 3 {
-		t.Fatalf("expected descendApply to visit full tree, got %d", calls)
-	}
-
 	idx := &_index{propertyKeys: map[*yaml.Node]*yaml.Node{}, parentNodes: map[*yaml.Node]*yaml.Node{}}
 	q := segment{
 		kind: segmentKindDescendant,
@@ -273,9 +258,11 @@ func TestDescendApplyAndDescendantSegmentQuery(t *testing.T) {
 			kind: segmentDotWildcard,
 		},
 	}
-	result := q.Query(idx, root, root)
-	if len(result) == 0 {
-		t.Fatalf("expected descendant query to return at least one node")
+	if result := q.Query(idx, root, root); len(result) != 2 {
+		t.Fatalf("expected the array and the element in it, got %d nodes", len(result))
+	}
+	if result := q.Query(idx, nil, root); len(result) != 0 {
+		t.Fatalf("expected nothing from no node, got %d nodes", len(result))
 	}
 }
 
