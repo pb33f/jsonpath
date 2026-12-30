@@ -177,6 +177,7 @@ func (e functionExpr) length(idx index, node *yaml.Node, root *yaml.Node) litera
     //*  If the argument value is a string, the result is the number of
     //Unicode scalar values in the string.
     if args.literal != nil && args.literal.string != nil {
+        charge(idx, len(*args.literal.string))
         res := utf8.RuneCountInString(*args.literal.string)
         return literal{integer: &res}
     }
@@ -222,7 +223,14 @@ func (e functionExpr) match(idx index, node *yaml.Node, root *yaml.Node) literal
     if arg1.literal.string == nil || arg2.literal.string == nil {
         return literal{bool: &[]bool{false}[0]}
     }
-    matched, _ := regexp.MatchString(fmt.Sprintf("^(%s)$", *arg2.literal.string), *arg1.literal.string)
+    return matchPattern(idx, fmt.Sprintf("^(%s)$", *arg2.literal.string), *arg1.literal.string)
+}
+
+// matchPattern is false for a pattern that is not a regular expression.
+func matchPattern(idx index, pattern, text string) literal {
+    charge(idx, workBetweenChecks) // compiling the pattern alone can take a millisecond
+    compiled, err := regexp.Compile(pattern)
+    matched := err == nil && matchText(idx, compiled, text)
     return literal{bool: &matched}
 }
 
@@ -235,8 +243,7 @@ func (e functionExpr) search(idx index, node *yaml.Node, root *yaml.Node) litera
     if arg1.literal.string == nil || arg2.literal.string == nil {
         return literal{bool: &[]bool{false}[0]}
     }
-    matched, _ := regexp.MatchString(*arg2.literal.string, *arg1.literal.string)
-    return literal{bool: &matched}
+    return matchPattern(idx, *arg2.literal.string, *arg1.literal.string)
 }
 
 func (e functionExpr) value(idx index, node *yaml.Node, root *yaml.Node) literal {
@@ -322,7 +329,7 @@ func (q singularQuery) Evaluate(idx index, node *yaml.Node, root *yaml.Node) lit
         return q.relQuery.Evaluate(idx, node, root)
     }
     if q.absQuery != nil {
-        return q.absQuery.Evaluate(idx, node, root)
+        return absoluteValue(idx, q.absQuery, node, root)
     }
     return literal{}
 }
@@ -337,7 +344,7 @@ func (q relQuery) Evaluate(idx index, node *yaml.Node, root *yaml.Node) literal 
 }
 
 func (q absQuery) Evaluate(idx index, node *yaml.Node, root *yaml.Node) literal {
-    result := q.Query(idx, root, root)
+    result := jsonPathAST(q).evaluate(root, evaluationOf(idx))
     if len(result) == 1 {
         return nodeToLiteral(result[0])
     }
@@ -400,6 +407,7 @@ func (e functionExpr) checkType(idx index, node *yaml.Node, root *yaml.Node, che
     }
 
     if args.kind == functionArgTypeNodes {
+        charge(idx, len(args.nodes))
         for _, lit := range args.nodes {
             if !checker(lit) {
                 return literal{bool: &falseLit}

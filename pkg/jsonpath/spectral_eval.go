@@ -44,46 +44,48 @@ func (e *spectralBoolExpr) Matches(idx index, node *yaml.Node, root *yaml.Node) 
 }
 
 func (e *spectralBoolExpr) evaluate(ctx spectralEvalContext) (bool, bool) {
-	if e == nil {
-		return false, false
-	}
-	switch e.kind {
-	case spectralBoolValue:
-		value := e.value.evaluate(ctx)
-		return value.truthy(), value.kind != spectralInvalid
-	case spectralBoolNot:
-		result, valid := e.left.evaluate(ctx)
-		return !result, valid
-	case spectralBoolAnd:
-		left, valid := e.left.evaluate(ctx)
-		if !valid || !left {
-			return left, valid
-		}
-		return e.right.evaluate(ctx)
-	case spectralBoolOr:
-		left, valid := e.left.evaluate(ctx)
-		if !valid || left {
-			return left, valid
-		}
-		return e.right.evaluate(ctx)
-	case spectralBoolCompare:
-		left := e.left.value.evaluate(ctx)
-		right := e.right.value.evaluate(ctx)
-		if left.kind == spectralInvalid || right.kind == spectralInvalid {
+	// Walk along a chain of && or || rather than recurse: it has no length limit.
+	for e != nil {
+		switch e.kind {
+		case spectralBoolValue:
+			value := e.value.evaluate(ctx)
+			return value.truthy(), value.kind != spectralInvalid
+		case spectralBoolNot:
+			result, valid := e.left.evaluate(ctx)
+			return !result, valid
+		case spectralBoolAnd:
+			left, valid := e.left.evaluate(ctx)
+			if !valid || !left {
+				return left, valid
+			}
+			e = e.right
+		case spectralBoolOr:
+			left, valid := e.left.evaluate(ctx)
+			if !valid || left {
+				return left, valid
+			}
+			e = e.right
+		case spectralBoolCompare:
+			left := e.left.value.evaluate(ctx)
+			right := e.right.value.evaluate(ctx)
+			if left.kind == spectralInvalid || right.kind == spectralInvalid {
+				return false, false
+			}
+			return spectralCompare(left, right, e.op), true
+		case spectralBoolParen:
+			e = e.left
+		default:
 			return false, false
 		}
-		return spectralCompare(left, right, e.op), true
-	case spectralBoolParen:
-		return e.left.evaluate(ctx)
-	default:
-		return false, false
 	}
+	return false, false
 }
 
 func (e *spectralValueExpr) evaluate(ctx spectralEvalContext) spectralRuntimeValue {
 	if e == nil {
 		return spectralRuntimeValue{}
 	}
+	charge(ctx.index, 1)
 	var value spectralRuntimeValue
 	switch e.kind {
 	case spectralValueLiteral:
@@ -108,6 +110,7 @@ func (e *spectralValueExpr) evaluate(ctx spectralEvalContext) spectralRuntimeVal
 		}
 		resolved := value.node
 		for _, segment := range e.segments {
+			charge(ctx.index, len(resolved.Content)) // it goes through the names of a mapping
 			resolved = spectralResolveSegment(resolved, segment)
 			if resolved == nil {
 				return spectralRuntimeValue{}
@@ -119,7 +122,11 @@ func (e *spectralValueExpr) evaluate(ctx spectralEvalContext) spectralRuntimeVal
 	}
 
 	for _, postfix := range e.postfix {
-		value = spectralApplyPostfix(value, postfix)
+		charge(ctx.index, 1+len(value.string))
+		if value.node != nil {
+			charge(ctx.index, len(value.node.Content))
+		}
+		value = spectralApplyPostfix(ctx.index, value, postfix)
 		if value.kind == spectralMissing {
 			break
 		}
@@ -201,12 +208,9 @@ func spectralContextValue(kind contextVarKind, ctx spectralEvalContext) spectral
 	case contextVarParent:
 		return spectralRuntimeFromNode(filterCtx.Parent())
 	case contextVarParentProperty:
-		parent := filterCtx.Parent()
-		if parent != nil {
-			if parentContainer := ctx.index.getParentNode(parent); parentContainer != nil && parentContainer.Kind == yaml.SequenceNode {
-				if parentIndex, err := strconv.Atoi(filterCtx.ParentPropertyName()); err == nil {
-					return spectralRuntimeValue{kind: spectralNumber, number: float64(parentIndex), propertyMethodCoercion: true}
-				}
+		if fc, ok := ctx.index.(*filterContext); ok {
+			if parent := fc.here.parent(); parent.isElement() {
+				return spectralRuntimeValue{kind: spectralNumber, number: float64(parent.index), propertyMethodCoercion: true}
 			}
 		}
 		return spectralRuntimeValue{kind: spectralString, string: filterCtx.ParentPropertyName()}
@@ -248,7 +252,7 @@ func spectralResolveSegment(node *yaml.Node, segment spectralPathSegment) *yaml.
 	return nil
 }
 
-func spectralApplyPostfix(value spectralRuntimeValue, postfix spectralPostfix) spectralRuntimeValue {
+func spectralApplyPostfix(idx index, value spectralRuntimeValue, postfix spectralPostfix) spectralRuntimeValue {
 	if value.kind == spectralNumber && value.propertyMethodCoercion &&
 		(postfix.kind == spectralPostfixMatch || postfix.kind == spectralPostfixIndexOf || postfix.kind == spectralPostfixIncludes) {
 		value = spectralRuntimeValue{kind: spectralString, string: strconv.FormatFloat(value.number, 'f', -1, 64)}
@@ -258,7 +262,7 @@ func spectralApplyPostfix(value spectralRuntimeValue, postfix spectralPostfix) s
 		if value.kind != spectralString {
 			return spectralRuntimeValue{kind: spectralInvalid}
 		}
-		return spectralRuntimeValue{kind: spectralBoolean, boolean: postfix.regex.compiled.MatchString(value.string)}
+		return spectralRuntimeValue{kind: spectralBoolean, boolean: matchText(idx, postfix.regex.compiled, value.string)}
 	case spectralPostfixIndexOf:
 		if value.kind != spectralString {
 			return spectralRuntimeValue{kind: spectralInvalid}

@@ -2,7 +2,6 @@ package jsonpath
 
 import (
 	"fmt"
-	"github.com/pb33f/go-yaml"
 	"strings"
 )
 
@@ -79,16 +78,6 @@ func (s innerSegment) ToString() string {
 		panic("unknown child segment kind")
 	}
 	return builder.String()
-}
-
-func descendApply(value *yaml.Node, apply func(*yaml.Node)) {
-	if value == nil {
-		return
-	}
-	apply(value)
-	for _, child := range value.Content {
-		descendApply(child, apply)
-	}
 }
 
 func (s segment) IsSingular() bool {

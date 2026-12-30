@@ -30,6 +30,7 @@ type selector struct {
 	filter       filterSelector
 	jsonPathPlus bool // when true, enables MappingNode fallback for array index selectors
 	spectral     bool // when true, enables Spectral-only context typing for array index selectors
+	deep         bool // a filter with at least two filters around it in the same query
 }
 
 func (s selector) ToString() string {

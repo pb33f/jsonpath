@@ -57,6 +57,23 @@ store:
 
 ---
 
+## Paths you did not write
+
+A short path can take a very long time to run, or select more nodes than fit in memory. `$..*..*..*..*` selects the
+same nodes over and over. When a path comes from somebody else, use `QueryContext`, and give it a deadline:
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+defer cancel()
+
+results, err := path.QueryContext(ctx, &node) // err is context.DeadlineExceeded when time ran out
+```
+
+It stops working when the deadline passes. Running `Query` in a goroutine and giving up on it does not: the goroutine
+carries on.
+
+`NewPath` refuses a path with filters, function calls, parentheses and negations nested more than 1,000 levels deep.
+
 ## JSONPath Plus Extensions
 
 ### Backtick member escapes
@@ -126,6 +143,10 @@ $.store.book[?(@path == "$['store']['book'][0]")]
 # Returns: The first book object
 ```
 
+The path in front of the filter can reach the node in any way, by `..` for example. A node that is in the document
+several times, because a reference to it was resolved, has the path it was reached by. `..` returns such a node once, with
+the first of its paths.
+
 #### `@parent`
 
 Returns the parent node of the current node being evaluated. Requires parent tracking to be enabled (automatic when used).
@@ -165,6 +186,9 @@ $.store.*[?(@parentProperty == 'book')]
 
 # Returns: The details object under book
 ```
+
+An element that is asked for by its number does not count: in `$.items[0][?(@parentProperty == 'items')]` it is the name
+before the number. In [Spectral compatibility mode](#spectral-compatibility) it is the number, `0`.
 
 #### `@root`
 

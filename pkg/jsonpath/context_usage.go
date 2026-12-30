@@ -268,9 +268,7 @@ func (s *selector) collectContextVarUsage(usage *contextVarUsage) {
 func (f *filterSelector) collectContextVarUsage(usage *contextVarUsage) {
 	if f.spectralExpression != nil {
 		usage.property = usage.property || f.spectralExpression.usage.property
-		// Parent-property typing needs the container of the parent so sequence
-		// indexes remain numeric under lazy context tracking.
-		usage.parent = usage.parent || f.spectralExpression.usage.parent || f.spectralExpression.usage.parentProperty
+		usage.parent = usage.parent || f.spectralExpression.usage.parent
 		usage.parentProperty = usage.parentProperty || f.spectralExpression.usage.parentProperty
 		usage.path = usage.path || f.spectralExpression.usage.path
 		// Spectral @property is numeric for sequence elements, so lazy mode
